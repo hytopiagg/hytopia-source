@@ -45,6 +45,7 @@ export default class SceneUI {
     this._state = data.state ?? {};
     this._templateId = data.templateId;
     this._viewDistance = data.viewDistance ?? 25;
+    this._needsUpdatePosition = data.position !== undefined;
 
     this._object = this._createObject(data.templateRenderer);
   }
@@ -152,6 +153,7 @@ export default class SceneUI {
   }
 
   public setPosition(position: Vector3Like) {
+    this._attachedToEntityId = undefined;
     this._position.copy(position);
     this._needsUpdatePosition = true;
   }
