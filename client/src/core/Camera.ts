@@ -11,20 +11,37 @@ const MIN_ZOOM = 3.0;
 const MAX_ZOOM = 10.0;
 const INITIAL_ZOOM = 6.0;
 const CAMERA_LERP_TIME = 0.2;
+const CAMERA_COLLISION_RAYCAST_INTERVAL_S = 1 / 30;
+const CAMERA_COLLISION_RAYCAST_ORIGIN_DELTA_SQ_THRESHOLD = 0.1 * 0.1;
+const CAMERA_COLLISION_RAYCAST_DIRECTION_DOT_THRESHOLD = 0.9995;
+const CAMERA_COLLISION_RAYCAST_DISTANCE_DELTA_THRESHOLD = 0.1;
+const CAMERA_ORIENTATION_EPSILON = 0.0001;
+const CAMERA_TRACKED_POSITION_LERP_TIME_S = 0.08;
+const CAMERA_TRACKED_POSITION_SNAP_DISTANCE_SQ = 4;
+const CAMERA_ATTACHED_POSITION_LERP_TIME_S = 0.06;
+const CAMERA_ATTACHED_POSITION_SNAP_DISTANCE_SQ = 9;
+const CAMERA_POSITION_DEADZONE_SQ = 0.0004; // 2cm
+const CAMERA_LOOK_AT_MIN_DISTANCE_SQ = 0.0004;
 
 // Working variables
 const vec2 = new Vector2();
 const vec3 = new Vector3();
 const vec3b = new Vector3();
 const vec3c = new Vector3();
+const vec3d = new Vector3();
+const vec3e = new Vector3();
 const modelViewEuler = new Euler(0, 0, 0, 'YXZ');
 const yawOnlyEuler = new Euler(0, 0, 0, 'YXZ');
 const entityYawEuler = new Euler(0, 0, 0, 'YXZ');
 const modelViewQuat = new Quaternion();
 const tempQuat = new Quaternion();
 const positionQuat = new Quaternion();
+const shoulderRotationAxis = new Vector3(0, 1, 0);
+const spectatorForward = new Vector3();
+const spectatorRight = new Vector3();
 
 const normalizeAngle = (radians: number): number => Math.atan2(Math.sin(radians), Math.cos(radians));
+const smoothingAlpha = (deltaS: number, timeConstantS: number): number => 1 - Math.exp(-deltaS / Math.max(0.001, timeConstantS));
 
 export enum CameraMode {
   FIRST_PERSON = 0,
@@ -56,6 +73,7 @@ export default class Camera {
   private _gameCameraAttachedEntityModelHiddenNodes: string[] = [];
   private _gameCameraAttachedEntityModelShownNodes: string[] = [];
   private _gameCameraAttachedPosition: Vector3 | undefined;
+  private _gameCameraAttachedPositionTarget: Vector3 | undefined;
   private _gameCameraCollidesWithBlocks: boolean = true;
   private _gameCameraForwardOffset: number = 0;
   private _gameCameraModelPitchesWithCamera: boolean = false;
@@ -70,6 +88,7 @@ export default class Camera {
   private _gameCameraRadialZoom: number = INITIAL_ZOOM;
   private _gameCameraTrackedEntity: Entity | undefined;
   private _gameCameraTrackedPosition: Vector3 | undefined;
+  private _gameCameraTrackedPositionTarget: Vector3 | undefined;
   private _gameCameraViewModelBaseCameraOffsets: Map<string, Vector3> = new Map();
   private _gameCameraPitch: number = 0.2;
   private _gameCameraShoulderRotationOffset: Quaternion = new Quaternion();
@@ -77,6 +96,12 @@ export default class Camera {
   private _gameCameraYaw: number = 0;
   private _gameCameraViewDir: Vector3 = new Vector3();
   private _gameCameraCollisionDistance: number = Infinity; // Current collision-adjusted distance
+  private _gameCameraCollisionTargetDistance: number = Infinity;
+  private _gameCameraCollisionRaycastHasSample: boolean = false;
+  private _gameCameraCollisionRaycastIntervalRemainingS: number = 0;
+  private _gameCameraCollisionRaycastDesiredDistance: number = 0;
+  private _gameCameraCollisionRaycastOrigin: Vector3 = new Vector3();
+  private _gameCameraCollisionRaycastDirection: Vector3 = new Vector3();
 
   private _spectatorCamera: PerspectiveCamera;
   private _spectatorCameraPitch: number = 0;
@@ -114,6 +139,10 @@ export default class Camera {
 
   public get gameCameraAttachedEntity(): Entity | undefined {
     return this._gameCameraAttachedEntity;
+  }
+
+  public get gameCameraYaw(): number {
+    return this._gameCameraYaw;
   }
 
   public get isGameCameraActive(): boolean {
@@ -268,6 +297,7 @@ export default class Camera {
     if (deserializedCamera.attachedToEntityId !== undefined) {
       if (deserializedCamera.attachedToEntityId !== null) {
         this._gameCameraAttachedPosition = undefined;
+        this._gameCameraAttachedPositionTarget = undefined;
       }
 
       this._gameCameraAttachedEntity = deserializedCamera.attachedToEntityId !== null
@@ -284,21 +314,33 @@ export default class Camera {
     }
 
     if (deserializedCamera.attachedToPosition !== undefined) {
-      if (deserializedCamera.attachedToPosition !== null) {
+      if (deserializedCamera.attachedToPosition === null) {
+        this._gameCameraAttachedPosition = undefined;
+        this._gameCameraAttachedPositionTarget = undefined;
+      } else {
         if (this._gameCameraAttachedEntity) {
           this._gameCameraAttachedEntity.setModelHiddenNodes([]);
           this._gameCameraAttachedEntity.setModelShownNodes([]);
           this._gameCameraAttachedEntity = undefined;
         }
-      }
 
-      this._gameCameraAttachedPosition = deserializedCamera.attachedToPosition !== null
-        ? new Vector3(
-            deserializedCamera.attachedToPosition.x,
-            deserializedCamera.attachedToPosition.y,
-            deserializedCamera.attachedToPosition.z,
-          )
-        : undefined;
+        this._gameCameraAttachedPositionTarget ??= new Vector3();
+        this._gameCameraAttachedPositionTarget.set(
+          deserializedCamera.attachedToPosition.x,
+          deserializedCamera.attachedToPosition.y,
+          deserializedCamera.attachedToPosition.z,
+        );
+
+        if (!this._gameCameraAttachedPosition) {
+          this._gameCameraAttachedPosition = new Vector3().copy(this._gameCameraAttachedPositionTarget);
+        } else if (
+          this._gameCameraAttachedPosition.distanceToSquared(this._gameCameraAttachedPositionTarget)
+          > CAMERA_ATTACHED_POSITION_SNAP_DISTANCE_SQ
+        ) {
+          // Snap large jumps (teleports) immediately.
+          this._gameCameraAttachedPosition.copy(this._gameCameraAttachedPositionTarget);
+        }
+      }
 
       this.useGameCamera();
     }
@@ -361,13 +403,13 @@ export default class Camera {
     }
 
     if (deserializedCamera.shoulderAngle !== undefined) { // shoulderAngle is received in degrees
-      this._gameCameraShoulderRotationOffset.setFromAxisAngle(new Vector3(0, 1, 0), deserializedCamera.shoulderAngle * Math.PI / 180);
+      this._gameCameraShoulderRotationOffset.setFromAxisAngle(shoulderRotationAxis, deserializedCamera.shoulderAngle * Math.PI / 180);
     }
 
     if (deserializedCamera.trackedEntityId !== undefined) {
-      if (deserializedCamera.trackedEntityId !== null) {
-        this._gameCameraTrackedPosition = undefined;
-      }
+      // Target entity/position are mutually exclusive.
+      this._gameCameraTrackedPosition = undefined;
+      this._gameCameraTrackedPositionTarget = undefined;
 
       this._gameCameraTrackedEntity = deserializedCamera.trackedEntityId !== null
         ? this._game.entityManager.getEntity(deserializedCamera.trackedEntityId)
@@ -375,17 +417,30 @@ export default class Camera {
     }
 
     if (deserializedCamera.trackedPosition !== undefined) {
-      if (deserializedCamera.trackedPosition !== null) {
-        this._gameCameraTrackedEntity = undefined;
-      }
+      // Target entity/position are mutually exclusive.
+      this._gameCameraTrackedEntity = undefined;
 
-      this._gameCameraTrackedPosition = deserializedCamera.trackedPosition !== null
-        ? new Vector3(
-            deserializedCamera.trackedPosition.x,
-            deserializedCamera.trackedPosition.y,
-            deserializedCamera.trackedPosition.z,
-          )
-        : undefined;
+      if (deserializedCamera.trackedPosition === null) {
+        this._gameCameraTrackedPosition = undefined;
+        this._gameCameraTrackedPositionTarget = undefined;
+      } else {
+        this._gameCameraTrackedPositionTarget ??= new Vector3();
+        this._gameCameraTrackedPositionTarget.set(
+          deserializedCamera.trackedPosition.x,
+          deserializedCamera.trackedPosition.y,
+          deserializedCamera.trackedPosition.z,
+        );
+
+        if (!this._gameCameraTrackedPosition) {
+          this._gameCameraTrackedPosition = new Vector3().copy(this._gameCameraTrackedPositionTarget);
+        } else if (
+          this._gameCameraTrackedPosition.distanceToSquared(this._gameCameraTrackedPositionTarget)
+          > CAMERA_TRACKED_POSITION_SNAP_DISTANCE_SQ
+        ) {
+          // Snap large jumps (teleports) immediately instead of smoothing through walls/geometry.
+          this._gameCameraTrackedPosition.copy(this._gameCameraTrackedPositionTarget);
+        }
+      }
     }
 
     if (deserializedCamera.zoom !== undefined) {
@@ -496,9 +551,94 @@ export default class Camera {
     }
   }
 
+  private _shouldSampleGameCameraCollision(
+    lookAtTarget: Vector3,
+    direction: Vector3,
+    desiredDistance: number,
+    frameDeltaS: number,
+  ): boolean {
+    this._gameCameraCollisionRaycastIntervalRemainingS = Math.max(
+      0,
+      this._gameCameraCollisionRaycastIntervalRemainingS - frameDeltaS,
+    );
+
+    if (!this._gameCameraCollisionRaycastHasSample) {
+      return true;
+    }
+
+    if (this._gameCameraCollisionRaycastIntervalRemainingS <= 0) {
+      return true;
+    }
+
+    if (
+      lookAtTarget.distanceToSquared(this._gameCameraCollisionRaycastOrigin)
+      > CAMERA_COLLISION_RAYCAST_ORIGIN_DELTA_SQ_THRESHOLD
+    ) {
+      return true;
+    }
+
+    if (
+      direction.dot(this._gameCameraCollisionRaycastDirection)
+      < CAMERA_COLLISION_RAYCAST_DIRECTION_DOT_THRESHOLD
+    ) {
+      return true;
+    }
+
+    return Math.abs(desiredDistance - this._gameCameraCollisionRaycastDesiredDistance)
+      > CAMERA_COLLISION_RAYCAST_DISTANCE_DELTA_THRESHOLD;
+  }
+
+  private _sampleGameCameraCollisionDistance(
+    lookAtTarget: Vector3,
+    direction: Vector3,
+    desiredDistance: number,
+  ): void {
+    this._raycaster.set(lookAtTarget, direction);
+    this._raycaster.far = desiredDistance;
+
+    let targetDistance = desiredDistance;
+    const intersects = this._raycaster.intersectObjects(this._game.chunkMeshManager.solidMeshesInScene, false);
+    if (intersects.length > 0) {
+      // Account for near plane so the camera frustum doesn't graze the block face.
+      const nearPadding = this._gameCamera.near + 0.1;
+      targetDistance = Math.max(0.5, intersects[0].distance - nearPadding);
+    }
+
+    this._gameCameraCollisionTargetDistance = targetDistance;
+    this._gameCameraCollisionRaycastOrigin.copy(lookAtTarget);
+    this._gameCameraCollisionRaycastDirection.copy(direction);
+    this._gameCameraCollisionRaycastDesiredDistance = desiredDistance;
+    this._gameCameraCollisionRaycastIntervalRemainingS = CAMERA_COLLISION_RAYCAST_INTERVAL_S;
+    this._gameCameraCollisionRaycastHasSample = true;
+  }
+
   private _updateGameCamera(frameDeltaS: number): void {
     if (!this._gameCameraAttachedEntity && !this._gameCameraAttachedPosition) {
       return console.warn(`Camera._updateGameCamera(): No camera attachment or position set for game camera.`);
+    }
+
+    if (this._gameCameraAttachedPosition && this._gameCameraAttachedPositionTarget) {
+      const lerpT = smoothingAlpha(frameDeltaS, CAMERA_ATTACHED_POSITION_LERP_TIME_S);
+      this._gameCameraAttachedPosition.lerp(this._gameCameraAttachedPositionTarget, lerpT);
+
+      if (
+        this._gameCameraAttachedPosition.distanceToSquared(this._gameCameraAttachedPositionTarget)
+        <= CAMERA_POSITION_DEADZONE_SQ
+      ) {
+        this._gameCameraAttachedPosition.copy(this._gameCameraAttachedPositionTarget);
+      }
+    }
+
+    if (this._gameCameraTrackedPosition && this._gameCameraTrackedPositionTarget) {
+      const lerpT = smoothingAlpha(frameDeltaS, CAMERA_TRACKED_POSITION_LERP_TIME_S);
+      this._gameCameraTrackedPosition.lerp(this._gameCameraTrackedPositionTarget, lerpT);
+
+      if (
+        this._gameCameraTrackedPosition.distanceToSquared(this._gameCameraTrackedPositionTarget)
+        <= CAMERA_POSITION_DEADZONE_SQ
+      ) {
+        this._gameCameraTrackedPosition.copy(this._gameCameraTrackedPositionTarget);
+      }
     }
 
     // Get base positions for camera calculations
@@ -508,13 +648,18 @@ export default class Camera {
 
     // Calculate look direction and orientation if we have a look target
     if (lookAtPosition) {
-      lookAtDirection = new Vector3().subVectors(attachedPosition, lookAtPosition).normalize();
+      const lookAtDistanceSq = vec3d.subVectors(attachedPosition, lookAtPosition).lengthSq();
+      if (lookAtDistanceSq >= CAMERA_LOOK_AT_MIN_DISTANCE_SQ) {
+        lookAtDirection = vec3d.normalize();
 
-      this._updateGameCameraOrientation(
-        Math.asin(lookAtDirection.y),
-        Math.atan2(lookAtDirection.x, lookAtDirection.z) 
-      );
+        this._updateGameCameraOrientation(
+          Math.asin(lookAtDirection.y),
+          Math.atan2(lookAtDirection.x, lookAtDirection.z) 
+        );
+      }
     }
+
+    let projectionMatrixDirty = false;
 
     // Handle film offset - scale by zoom to prevent crosshair drift
     const filmOffset = this._gameCamera.filmOffset;
@@ -532,6 +677,7 @@ export default class Camera {
         const filmOffsetLerpFactor = Math.min(frameDeltaS / CAMERA_LERP_TIME, 1);
         this._gameCamera.filmOffset = filmOffset + (scaledTargetFilmOffset - filmOffset) * filmOffsetLerpFactor;
       }
+      projectionMatrixDirty = true;
     }
 
     // Handle fov
@@ -540,6 +686,7 @@ export default class Camera {
     if (fov !== targetFov) {
       const fovLerpFactor = Math.min(frameDeltaS / CAMERA_LERP_TIME, 1);
       this._gameCamera.fov = fov + (targetFov - fov) * fovLerpFactor;
+      projectionMatrixDirty = true;
     }
 
     // Handle zoom
@@ -548,6 +695,7 @@ export default class Camera {
     if (zoom !== targetZoom) {
       const zoomLerpFactor = Math.min(frameDeltaS / CAMERA_LERP_TIME, 1);
       this._gameCamera.zoom = zoom + (targetZoom - zoom) * zoomLerpFactor;
+      projectionMatrixDirty = true;
     }
 
     // Position and orient camera based on mode
@@ -571,7 +719,7 @@ export default class Camera {
       this._gameCamera.position.add(direction);
       this._gameCamera.quaternion.copy(quaternion);
 
-      if (lookAtPosition) {
+      if (lookAtPosition && lookAtDirection) {
         this._lookAt(this._gameCamera, lookAtPosition);
       }
     }
@@ -579,7 +727,7 @@ export default class Camera {
     if (this._gameCameraMode === CameraMode.THIRD_PERSON) {
       const radius = this._gameCameraRadialZoom - 1;
       const heightOffset = 1.25;
-      const lookAtTarget = (lookAtPosition || attachedPosition).clone();
+      const lookAtTarget = vec3c.copy(lookAtPosition || attachedPosition);
       
       // Default +y 0.5 offset for better default player perspective for now.
       // Devs can adjust this with their own provided offset for gameCameraOffset in the sdk.
@@ -600,7 +748,7 @@ export default class Camera {
 
       // Apply visual rotation to camera position around the look target (skip if no rotation, if not identity quat)
       if (this._gameCameraShoulderRotationOffset.w !== 1) {
-        const positionOffset = this._gameCamera.position.clone().sub(lookAtTarget);
+        const positionOffset = vec3e.copy(this._gameCamera.position).sub(lookAtTarget);
         positionOffset.applyQuaternion(this._gameCameraShoulderRotationOffset);
         this._gameCamera.position.copy(lookAtTarget).add(positionOffset);
       }
@@ -617,23 +765,18 @@ export default class Camera {
       const desiredDistance = this._gameCamera.position.distanceTo(lookAtTarget);
 
       if (this._gameCameraCollidesWithBlocks) {
-        this._raycaster.set(lookAtTarget, direction);
-        this._raycaster.far = desiredDistance;
-        
-        const collisionMeshes = this._game.chunkMeshManager.solidMeshesInScene;
-        // Determine target distance based on collision
-        let targetDistance = desiredDistance;
-        const intersects = this._raycaster.intersectObjects(collisionMeshes, false);
-        if (intersects.length > 0) {
-          // Account for near plane so the camera frustum doesn't graze the block face.
-          const nearPadding = this._gameCamera.near + 0.1;
-          targetDistance = Math.max(0.5, intersects[0].distance - nearPadding);
+        if (this._shouldSampleGameCameraCollision(lookAtTarget, direction, desiredDistance, frameDeltaS)) {
+          this._sampleGameCameraCollisionDistance(lookAtTarget, direction, desiredDistance);
         }
-        
+
+        if (!Number.isFinite(this._gameCameraCollisionDistance)) {
+          this._gameCameraCollisionDistance = this._gameCameraCollisionTargetDistance;
+        }
+
         // Smooth camera movement both in/out to reduce jarring jumps.
         const inSpeed = 20.0;  // Faster to avoid noticeable clipping.
         const outSpeed = 10.0; // Slower for smooth recovery.
-        const delta = targetDistance - this._gameCameraCollisionDistance;
+        const delta = this._gameCameraCollisionTargetDistance - this._gameCameraCollisionDistance;
         if (delta !== 0) {
           const maxStep = frameDeltaS * (delta < 0 ? inSpeed : outSpeed);
           const step = Math.sign(delta) * Math.min(Math.abs(delta), maxStep);
@@ -650,6 +793,9 @@ export default class Camera {
       } else {
         // Reset collision distance when collision is disabled.
         this._gameCameraCollisionDistance = desiredDistance;
+        this._gameCameraCollisionTargetDistance = desiredDistance;
+        this._gameCameraCollisionRaycastHasSample = false;
+        this._gameCameraCollisionRaycastIntervalRemainingS = 0;
       }
 
       // Look at target - this maintains proper orientation
@@ -737,12 +883,25 @@ export default class Camera {
       }
     }
     
-    this._gameCamera.updateProjectionMatrix();
+    if (projectionMatrixDirty) {
+      this._gameCamera.updateProjectionMatrix();
+    }
   }
 
   private _updateGameCameraOrientation(pitch: number, yaw: number): void {
+    const normalizedYaw = normalizeAngle(yaw);
+    const yawDelta = normalizeAngle(normalizedYaw - this._gameCameraYaw);
+
+    // Avoid spamming unchanged orientation packets; this reduces network churn and camera feedback jitter.
+    if (
+      Math.abs(this._gameCameraPitch - pitch) <= CAMERA_ORIENTATION_EPSILON &&
+      Math.abs(yawDelta) <= CAMERA_ORIENTATION_EPSILON
+    ) {
+      return;
+    }
+
     this._gameCameraPitch = pitch;
-    this._gameCameraYaw = yaw;
+    this._gameCameraYaw = normalizedYaw;
 
     EventRouter.instance.emit(CameraEventType.GameCameraOrientationChange, {
       pitch: -1 * this._gameCameraPitch,
@@ -762,8 +921,8 @@ export default class Camera {
     const moveSpeed = 15 * frameDeltaS;
 
     // Get camera direction vectors
-    const forward = new Vector3(0, 0, -1).applyEuler(this._spectatorCamera.rotation);
-    const right = new Vector3(1, 0, 0).applyEuler(this._spectatorCamera.rotation);
+    const forward = spectatorForward.set(0, 0, -1).applyEuler(this._spectatorCamera.rotation);
+    const right = spectatorRight.set(1, 0, 0).applyEuler(this._spectatorCamera.rotation);
 
     // Handle movement
     if (inputState['w']) this._spectatorCamera.position.addScaledVector(forward, moveSpeed);
