@@ -414,7 +414,7 @@ export default class ModelRegistry {
       
       if (!fs.existsSync(dirPath)) continue;
 
-      const files = await glob('**/*.{gltf,glb}', { cwd: dirPath, follow: true });
+      const files = await glob('**/*.{gltf,glb}', { cwd: dirPath, follow: true, ignore: '**/.optimized/**' });
       for (const file of files) {
         modelPaths.push(path.join(dirPath, file));
       }
