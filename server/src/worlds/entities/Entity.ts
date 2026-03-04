@@ -1214,6 +1214,58 @@ export default class Entity extends RigidBody implements protocol.Serializable {
   }
 
   /**
+   * Applies an impulse to the entity.
+   *
+   * @remarks
+   * If the entity is currently parented, it will be automatically detached
+   * from its parent (preserving its current world position and rotation)
+   * before the impulse is applied.
+   *
+   * @param impulse - The impulse to apply.
+   *
+   * **Category:** Entities
+   */
+  public override applyImpulse(impulse: Vector3Like) {
+    this._detachFromParentIfNeeded();
+    super.applyImpulse(impulse);
+  }
+
+  /**
+   * Applies an impulse to the entity at a specific point.
+   *
+   * @remarks
+   * If the entity is currently parented, it will be automatically detached
+   * from its parent (preserving its current world position and rotation)
+   * before the impulse is applied.
+   *
+   * @param impulse - The impulse to apply.
+   * @param point - The point at which to apply the impulse.
+   *
+   * **Category:** Entities
+   */
+  public override applyImpulseAtPoint(impulse: Vector3Like, point: Vector3Like) {
+    this._detachFromParentIfNeeded();
+    super.applyImpulseAtPoint(impulse, point);
+  }
+
+  /**
+   * Applies a torque impulse to the entity.
+   *
+   * @remarks
+   * If the entity is currently parented, it will be automatically detached
+   * from its parent (preserving its current world position and rotation)
+   * before the impulse is applied.
+   *
+   * @param torqueImpulse - The torque impulse to apply.
+   *
+   * **Category:** Entities
+   */
+  public override applyTorqueImpulse(torqueImpulse: Vector3Like) {
+    this._detachFromParentIfNeeded();
+    super.applyTorqueImpulse(torqueImpulse);
+  }
+
+  /**
    * Sets the interpolation time in milliseconds applied to position changes.
    * 
    * @param interpolationMs - The interpolation time in milliseconds to set.
@@ -1466,6 +1518,15 @@ export default class Entity extends RigidBody implements protocol.Serializable {
   /*
    * Helpers
    */
+
+  /** @internal */
+  private _detachFromParentIfNeeded(): void {
+    if (this._parent) {
+      const currentPosition = this.position;
+      const currentRotation = this.rotation;
+      this.setParent(undefined, undefined, currentPosition, currentRotation);
+    }
+  }
 
   /** @internal */
   private _positionExceedsThreshold(a: Vector3Like, b: Vector3Like): boolean {
