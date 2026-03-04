@@ -216,9 +216,16 @@ export default class WebServer extends EventRouter {
       return;
     }
 
-    // Validate path
-    const urlPath = decodeURIComponent(reqPath.split('?')[0]);
-    if (urlPath.includes('..')) {
+    // Validate path - decode iteratively to handle double-encoding attacks
+    let urlPath = reqPath.split('?')[0];
+    let decoded = decodeURIComponent(urlPath);
+
+    while (decoded !== urlPath) {
+      urlPath = decoded;
+      decoded = decodeURIComponent(urlPath);
+    }
+
+    if (decoded.includes('..') || decoded.includes('\\')) {
       respond(400);
       res.end();
 

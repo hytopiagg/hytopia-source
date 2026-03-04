@@ -378,7 +378,19 @@ export default class NetworkManager {
 
     // Handle encoding byte and decompression
     if (this._isGzip(dataUint8Array)) {
-      dataUint8Array = new Uint8Array(gunzipSync(dataUint8Array));
+      try {
+        const decompressed = gunzipSync(dataUint8Array);
+
+        if (decompressed.byteLength > 64 * 1024 * 1024) { // 64MB decompression limit
+          console.error('NetworkManager: Decompressed packet exceeds maximum size, dropping.');
+          return;
+        }
+
+        dataUint8Array = new Uint8Array(decompressed);
+      } catch (error) {
+        console.error('NetworkManager: Decompression failed, dropping packet.', error);
+        return;
+      }
     }
 
     // Msgpackr Decode

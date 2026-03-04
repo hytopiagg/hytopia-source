@@ -11,9 +11,9 @@ export type ChatMessageSchema = {
 export const chatMessageSchema: JSONSchemaType<ChatMessageSchema> = {
   type: 'object',
   properties: {
-    m: { type: 'string' },
+    m: { type: 'string', maxLength: 500 },
     c: { ...hexColorSchema, nullable: true },
-    p: { type: 'string', nullable: true },
+    p: { type: 'string', nullable: true, maxLength: 64 },
   },
   required: ['m'],
   additionalProperties: false,

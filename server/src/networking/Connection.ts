@@ -64,8 +64,12 @@ export interface ConnectionEventPayloads {
 export default class Connection extends EventRouter {
   private static _cachedPacketsSerializedBuffer: Map<AnyPacket[], Buffer> = new Map();
 
+  private static readonly MAX_PACKETS_PER_SECOND = 200;
+
   private _closeTimeout: NodeJS.Timeout | null = null;
   private _isDuplicate: boolean = false;
+  private _packetCount: number = 0;
+  private _packetWindowStart: number = Date.now();
   private _ws: WebSocket | undefined;
   private _wsBinding: boolean = false;
   private _wt: WebTransportSessionImpl | undefined;
@@ -177,8 +181,11 @@ export default class Connection extends EventRouter {
         'packetIds': packets.map(p => p[0]).join(','),
       },
     }, span => {
-      let outputBuffer = msgpackr.pack(packets);
-      
+      // Copy buffer immediately - msgpackr.pack() returns a view into a shared internal
+      // buffer that gets overwritten on the next pack() call. Without copying, cached
+      // buffers can be corrupted when multiple packet batches are serialized per tick.
+      let outputBuffer = Buffer.from(msgpackr.pack(packets));
+
       if (outputBuffer.byteLength > 64 * 1024) { // Compress packets larger than 64kb, mainly chunks.
         outputBuffer = gzipSync(outputBuffer, { level: 1 });
       }
@@ -439,6 +446,18 @@ export default class Connection extends EventRouter {
   };
 
   private _onMessage = (data: Buffer): void => {
+    // Rate limiting: drop packets if client exceeds threshold
+    const now = Date.now();
+
+    if (now - this._packetWindowStart > 1000) {
+      this._packetCount = 0;
+      this._packetWindowStart = now;
+    }
+
+    if (++this._packetCount > Connection.MAX_PACKETS_PER_SECOND) {
+      return; // Rate limited
+    }
+
     try {
       const packet = this._deserialize(data);
 
