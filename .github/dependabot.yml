@@ -1,0 +1,58 @@
+version: 2
+
+updates:
+  # Server dependencies
+  - package-ecosystem: "npm"
+    directory: "/server"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "server"
+    reviewers:
+      - "iamarkdev"
+    commit-message:
+      prefix: "deps(server):"
+
+  # Client dependencies
+  - package-ecosystem: "npm"
+    directory: "/client"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "client"
+    reviewers:
+      - "iamarkdev"
+    commit-message:
+      prefix: "deps(client):"
+
+  # Protocol dependencies
+  - package-ecosystem: "npm"
+    directory: "/protocol"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "protocol"
+    reviewers:
+      - "iamarkdev"
+    commit-message:
+      prefix: "deps(protocol):"
+
+  # GitHub Actions (if any)
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "ci"
+    commit-message:
+      prefix: "ci:"
