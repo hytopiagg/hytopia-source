@@ -128,12 +128,24 @@ export default class Socket extends EventRouter {
     if (connectionId && this._isValidConnectionId(connectionId)) {
       return { connectionId, connectionParams };
     } else {
-      const sessionResult = await PlatformGateway.instance.getPlayerSession(sessionToken);
-      
-      if (sessionResult?.error) {
-        return { error: sessionResult.error };
-      } else if (sessionResult) {
-        return { connectionParams, session: sessionResult as Session };
+      try {
+        const AUTH_TIMEOUT_MS = 5000;
+        const sessionResult = await Promise.race([
+          PlatformGateway.instance.getPlayerSession(sessionToken),
+          new Promise<null>(resolve => setTimeout(() => resolve(null), AUTH_TIMEOUT_MS)),
+        ]);
+
+        if (sessionResult === null) {
+          return { error: 'Authentication timeout' };
+        }
+
+        if (sessionResult?.error) {
+          return { error: sessionResult.error };
+        } else if (sessionResult) {
+          return { connectionParams, session: sessionResult as Session };
+        }
+      } catch (error) {
+        return { error };
       }
     }
 
