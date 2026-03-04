@@ -1,0 +1,20 @@
+{
+  "name": "hytopia-procedural-map-generation",
+  "version": "1.0.0",
+  "description": "Procedural map generation example for Hytopia SDK",
+  "scripts": {
+    "build:sumo": "npx tsx generators/sumo-arena.ts",
+    "build:islands": "npx tsx generators/floating-islands.ts",
+    "build:all": "npm run build:sumo && npm run build:islands",
+    "dev": "npx tsx index.ts",
+    "dev:sumo": "MAP_NAME=sumo-arena npx tsx index.ts",
+    "dev:islands": "MAP_NAME=floating-islands npx tsx index.ts"
+  },
+  "dependencies": {
+    "hytopia": "latest"
+  },
+  "devDependencies": {
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  }
+}
