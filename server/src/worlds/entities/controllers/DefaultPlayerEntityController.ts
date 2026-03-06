@@ -7,6 +7,7 @@ import { EntityModelAnimationBlendMode, EntityModelAnimationLoopMode } from '@/w
 import ErrorHandler from '@/errors/ErrorHandler';
 import PlayerEntity from '@/worlds/entities/PlayerEntity';
 import BlockType from '@/worlds/blocks/BlockType';
+import { resolveDeterministicMovementDirection } from '@/worlds/entities/controllers/shared/DeterministicMovementCore';
 import type { PlayerInput } from '@/players/Player';
 import type { PlayerCameraOrientation } from '@/players/PlayerCamera';
 import type Vector3Like from '@/shared/types/math/Vector3Like';
@@ -282,6 +283,9 @@ export default class DefaultPlayerEntityController extends BaseEntityController 
   /** @internal - Reusable vector for platform velocity fallback to avoid per-tick allocation */
   private readonly _reusablePlatformVelocity = { x: 0, y: 0, z: 0 };
 
+  /** @internal - Reusable vector for owner prediction motion basis sync */
+  private readonly _reusableOwnerPredictionMotionBasisVelocity = { x: 0, y: 0, z: 0 };
+
   /** @internal - Reusable vector for target velocities to avoid per-tick allocation */
   private readonly _reusableTargetVelocities = { x: 0, y: 0, z: 0 };
 
@@ -371,6 +375,43 @@ export default class DefaultPlayerEntityController extends BaseEntityController 
    * **Category:** Controllers
    */
   public get isSwimming(): boolean { return this._liquidContactCount > 0; }
+
+  /**
+   * Owner-only motion basis velocity used by the client prediction path.
+   *
+   * @remarks
+   * This combines platform and external impulse motion, which are not derivable
+   * from deterministic input replay alone on the client.
+   *
+   * **Category:** Controllers
+   */
+  public get localPredictionMotionBasisVelocity(): Vector3Like {
+    const platformVelocity = this._platform?.linearVelocity ?? this._reusablePlatformVelocity;
+
+    this._reusableOwnerPredictionMotionBasisVelocity.x = platformVelocity.x + this._externalVelocity.x;
+    this._reusableOwnerPredictionMotionBasisVelocity.y = platformVelocity.y + this._externalVelocity.y;
+    this._reusableOwnerPredictionMotionBasisVelocity.z = platformVelocity.z + this._externalVelocity.z;
+
+    return this._reusableOwnerPredictionMotionBasisVelocity;
+  }
+
+  /**
+   * Remaining just-submerged sinking time for owner prediction, in milliseconds.
+   *
+   * **Category:** Controllers
+   */
+  public get localPredictionJustSubmergedRemainingMs(): number {
+    return Math.max(0, this._justSubmergedUntil - performance.now());
+  }
+
+  /**
+   * Remaining swim-upward cooldown for owner prediction, in milliseconds.
+   *
+   * **Category:** Controllers
+   */
+  public get localPredictionSwimUpwardCooldownRemainingMs(): number {
+    return Math.max(0, this._swimUpwardCooldownAt - performance.now());
+  }
 
   /**
    * The platform the entity is on, if any.
@@ -661,29 +702,17 @@ export default class DefaultPlayerEntityController extends BaseEntityController 
       const velocity = !this.isSwimming 
         ? isFastMovement ? this.runVelocity : this.walkVelocity
         : isFastMovement ? this.swimFastVelocity : this.swimSlowVelocity;
-
-      if (hasJoystickInput) {
-        // Joystick movement: exact direction relative to camera (jd: 0=forward)
-        const movementAngle = yaw + jd;
-        this._reusableTargetVelocities.x = -velocity * Math.sin(movementAngle);
-        this._reusableTargetVelocities.z = -velocity * Math.cos(movementAngle);
-      } else {
-        // WASD movement: discrete directions relative to camera
-        const sinYaw = Math.sin(yaw);
-        const cosYaw = Math.cos(yaw);
-
-        if (w) { this._reusableTargetVelocities.x -= velocity * sinYaw; this._reusableTargetVelocities.z -= velocity * cosYaw; }
-        if (s) { this._reusableTargetVelocities.x += velocity * sinYaw; this._reusableTargetVelocities.z += velocity * cosYaw; }
-        if (a) { this._reusableTargetVelocities.x -= velocity * cosYaw; this._reusableTargetVelocities.z += velocity * sinYaw; }
-        if (d) { this._reusableTargetVelocities.x += velocity * cosYaw; this._reusableTargetVelocities.z -= velocity * sinYaw; }
-
-        // Normalize diagonal movement to prevent speed boost
-        const horizontalSpeed = Math.sqrt(this._reusableTargetVelocities.x * this._reusableTargetVelocities.x + this._reusableTargetVelocities.z * this._reusableTargetVelocities.z);
-        if (horizontalSpeed > velocity) {
-          const factor = velocity / horizontalSpeed;
-          this._reusableTargetVelocities.x *= factor;
-          this._reusableTargetVelocities.z *= factor;
-        }
+      const movementDirection = resolveDeterministicMovementDirection({
+        yaw,
+        joystickDirection: hasJoystickInput ? jd : null,
+        w: !!w,
+        a: !!a,
+        s: !!s,
+        d: !!d,
+      });
+      if (movementDirection.lengthSq > 0) {
+        this._reusableTargetVelocities.x = movementDirection.x * velocity;
+        this._reusableTargetVelocities.z = movementDirection.z * velocity;
       }
     }
 

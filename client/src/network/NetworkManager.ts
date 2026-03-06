@@ -2,6 +2,7 @@ import protocol from '@hytopia.com/server-protocol';
 import { gunzipSync } from 'fflate';
 import { Packr, FLOAT32_OPTIONS } from 'msgpackr';
 import Deserializer from './Deserializer';
+import NetworkConditionSimulator from './NetworkConditionSimulator';
 import EventRouter from '../events/EventRouter';
 import Game from '../Game';
 import Servers from './Servers';
@@ -30,6 +31,12 @@ const packr = new Packr({ useFloat32: FLOAT32_OPTIONS.ALWAYS });
 
 const HEARTBEAT_INTERVAL_MS = 5000;
 let heartbeatReported = false;
+const SEQUENCED_MOVEMENT_INPUT_KEYS = new Set([
+  'w', 'a', 's', 'd',
+  'sp', 'sh', 'c',
+  'jd',
+]);
+const UNSEQUENCED_UNRELIABLE_INPUT_KEYS = new Set([ 'cp', 'cy' ]);
 
 type ServerFeatures = {
   supportsSceneInteract?: boolean;
@@ -99,6 +106,7 @@ export default class NetworkManager {
   private _serverLobbyId: string | undefined;
   private _serverVersion: string | undefined;
   private _syncStartTimeS: number = 0;
+  private _networkConditionSimulator: NetworkConditionSimulator;
 
   // Whether the World Packet has been received. This is intended to be used, for example,
   // as a reference point to determine whether game initialization has started.
@@ -106,8 +114,15 @@ export default class NetworkManager {
 
   public constructor(game: Game) {
     this._game = game;
+    this._networkConditionSimulator = new NetworkConditionSimulator(new URLSearchParams(window.location.search));
 
     window.addEventListener('beforeunload', () => this._killConnection());
+
+    if (this._networkConditionSimulator.enabled) {
+      console.info(
+        `NetworkManager: simulated network conditions enabled (${this._networkConditionSimulator.describe()}).`,
+      );
+    }
   }
 
   public get game(): Game { return this._game; }
@@ -185,25 +200,30 @@ export default class NetworkManager {
     return patch >= patchMin;
   }
 
-  public sendInputPacket(changedInputState: Record<string, any>): void {
-    let reliable = false;
+  public sendInputPacket(changedInputState: Record<string, any>, reliableOverride?: boolean): number | undefined {
+    let hasSequencedMovementInput = false;
+    let hasReliableNonMovementInput = false;
 
-    // If the input includes anything other than camera movements or joystick direction, send reliably
-    // Exception: jd=null (joystick stop movement) must be reliable to not risk it being dropped
     for (const key in changedInputState) {
-      if (key !== 'cp' && key !== 'cy' && (key !== 'jd' || changedInputState[key] === null)) {
-        reliable = true;
-        break;
+      if (SEQUENCED_MOVEMENT_INPUT_KEYS.has(key)) {
+        hasSequencedMovementInput = true;
+      } else if (!UNSEQUENCED_UNRELIABLE_INPUT_KEYS.has(key)) {
+        hasReliableNonMovementInput = true;
       }
     }
 
-    if (changedInputState.jd !== undefined) { // Only joystick packets need sequence numbers for ordering
-      changedInputState.sq = this._lastInputSequenceNumber;
+    let sequenceNumber: number | undefined;
+    if (hasSequencedMovementInput) {
+      sequenceNumber = this._lastInputSequenceNumber++;
+      changedInputState.sq = sequenceNumber;
     }
 
+    // Movement snapshots are sent unreliably for low latency.
+    // Action/state packets stay reliable unless mixed with movement data.
+    const reliable = reliableOverride ?? hasReliableNonMovementInput;
     this.sendPacket(protocol.createPacket(protocol.inputPacketDefinition, changedInputState), reliable);
 
-    this._lastInputSequenceNumber++;
+    return sequenceNumber;
   }
 
   public sendChatMessagePacket(message: string): void {
@@ -213,6 +233,12 @@ export default class NetworkManager {
 
   public sendPacket(packet: protocol.AnyPacket, reliable: boolean = true): void {
     const serializedPacket = packr.pack(packet);
+    this._networkConditionSimulator.schedule('outgoing', reliable, () => {
+      this._sendSerializedPacket(serializedPacket, reliable);
+    });
+  }
+
+  private _sendSerializedPacket(serializedPacket: Uint8Array, reliable: boolean): void {
 
     if (this._wt) {
       this._lastSendProtocol = 'wt';
@@ -281,8 +307,7 @@ export default class NetworkManager {
         try {
           // Zero-copy unframer: callback receives view, must process immediately
           const unframe = protocol.createPacketBufferUnframer((message: Uint8Array) => {
-            this._onMessage(message);
-            this._lastReceiveProtocol = 'wt';
+            this._scheduleIncomingMessage(message, true, 'wt');
           });
 
           while (true) {
@@ -304,8 +329,7 @@ export default class NetworkManager {
             const { value, done } = await reader.read();
             if (done) break;
             
-            this._lastReceiveProtocol = 'wt';
-            this._onMessage(value);
+            this._scheduleIncomingMessage(value, false, 'wt');
           }
         } catch (error) {
           console.log('NetworkManager: Datagrams no longer available.', error);
@@ -335,9 +359,19 @@ export default class NetworkManager {
       this._ws.onerror = () => this._ws!.close();
       this._ws.onclose = () => this._reconnect();
       this._ws.onmessage = (event: MessageEvent) => {
-        this._lastReceiveProtocol = 'ws';
-        this._onMessage(new Uint8Array(event.data as ArrayBuffer));
+        this._scheduleIncomingMessage(new Uint8Array(event.data as ArrayBuffer), true, 'ws');
       };
+    });
+  }
+
+  private _scheduleIncomingMessage(
+    data: Uint8Array,
+    reliable: boolean,
+    protocolName: 'wt' | 'ws',
+  ): void {
+    this._networkConditionSimulator.schedule('incoming', reliable, () => {
+      this._lastReceiveProtocol = protocolName;
+      this._onMessage(data);
     });
   }
 
@@ -572,7 +606,7 @@ export default class NetworkManager {
 
   private async _reconnect(): Promise<void> {
     // Check if server is still up - if not, it's an unexpected disconnect (crash)
-    const serverHealthy = await Servers.isCurrentServerHealthy().catch(() => false);
+    await Servers.isCurrentServerHealthy().catch(() => false);
 
     const url = new URL(window.location.href);
 
